@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Murmuration · 3D flocking</title>
+<title>Murmuration</title>
 <style>
   :root {
     color-scheme: dark;
@@ -301,299 +301,221 @@ const surface = $("simulation");
 const canvas = $("flock");
 const ctx = canvas.getContext("2d");
 const settings = $("settings");
-const {sin, cos, sqrt, PI, min, max} = Math;
+const {sin, cos, sqrt, PI, min, max, random} = Math;
 const clamp = (n, lo, hi) => min(hi, max(lo, n));
 const defaults = {
   color: "#11121a", background: "#e7aa85", size: 1, speed: 1, influence: 1,
-  count: innerWidth < 640 ? 1600 : 3200
+  count: innerWidth < 640 ? 2500 : 4800
 };
 const options = {...defaults};
 const pointer = {x: 0, y: 0, px: 0, py: 0, active: false, held: false, power: 0, pull: 0};
-let w, h, scale, spacing;
-const cruise = .36;
-const camera = {yaw: -.26, pitch: -.23, distance: 2.75, x:0, y:0, z:0};
-let time = 0, paused = false, last = 0, accumulated = 0;
+let w, h, scale, cell, columns, rows, grid;
+let time = 0, paused = false, last = 0;
 const birds = [];
 
-function random(bird) {
-  if (!bird) return Math.random();
-  // After initialization every bird owns its stream of random decisions.
-  const seed = bird.seed = (bird.seed + 0x6d2b79f5) >>> 0;
-  let z = Math.imul(seed ^ (seed>>>15), seed|1);
-  z ^= z + Math.imul(z ^ (z>>>7), z|61);
-  return ((z ^ (z>>>14)) >>> 0) / 4294967296;
-}
-
-function startFlock(count) {
-  // Sample a new volume and flight direction once, then let local rules take over.
-  const yaw = 2*PI*random();
-  const flight = {
-    c: cos(yaw), s: sin(yaw),
-    length: .86+.34*random(), height: .18+.16*random(), depth: .36+.24*random(),
-    slope: .5*(random()-.5), bend: 2*PI*random(), turn: 2*PI*random(),
-    lift: .08+.14*random(), sway: .10+.16*random()
-  };
-  tick = time = last = accumulated = 0;
-  birds.length = 0;
-  while (birds.length < count) birds.push(newBird(flight));
-}
-
-function newBird(flight) {
-  let x, y, z;
+function newBird() {
+  // Positions in an ellipsoid, with a few loose birds outside the main body.
+  let a, b, c;
   do {
-    x = random()*2-1; y = random()*2-1; z = random()*2-1;
-  } while (x*x+y*y+z*z > 1);
-  const {c,s,length,height,depth,slope,lift,sway} = flight;
-  const bend = 3.6*x + .9*z + flight.bend, turn = 2.4*x + .55*y + flight.turn;
-  const X = length*x, Y = height*y + slope*x - lift*sin(bend) + .077*z;
-  const Z = depth*z + sway*sin(turn);
-  // Start near the local tangent with individual variation, at cruise speed.
-  const dy = slope - 3.6*lift*cos(bend) + .38*(random()-.5);
-  const dz = 2.4*sway*cos(turn) + .48*(random()-.5);
-  const speed = cruise/sqrt(length*length+dy*dy+dz*dz);
+    a = 2 * random() - 1;
+    b = 2 * random() - 1;
+    c = 2 * random() - 1;
+  } while (a*a + b*b + c*c > 1);
+  const near = random() ** 16;
+  const loose = 1 + near * .36 + random() ** 12 * .24;
   return {
-    x: c*X-s*Z, y: Y, z: s*X+c*Z,
-    vx: (c*length-s*dz)*speed, vy: dy*speed, vz: (s*length+c*dz)*speed,
-    speed: cruise, ax: 0, ay: 0, az: 0, next: -1,
-    phase: random()*2*PI, beat: 3.6+1.8*random(), span: 6.4+2.4*random(),
-    seed: Math.floor(random()*0x100000000), neighbors: [], contacts: [],
-    pulse: -5, duration: 0, pending: null, angle: 0, tilt: 0,
-    tx: 0, ty: 0, tz: 0, bank: 0, depth: 0, screenX: 0, screenY: 0, nextDraw: -1,
-    noseX: 1, noseY: 0
+    a: a * loose, b: b * loose, c: c * loose,
+    phase: random() * PI * 2, beat: 3.6 + 1.8 * random(),
+    span: (4.6 + random() * 3.2) * (1 + 1.45 * near),
+    x: 0, y: 0, vx: 0, vy: 0, tx: 0, ty: 0, depth: 0, vz: 0,
+    steerX: 0, steerY: 0, damping: 0, urgency: 0,
+    heading: 0, speed: 0, yaw: 0, bank: 0, next: -1, fresh: true
   };
 }
 
 function resize() {
   const ratio = min(devicePixelRatio || 1, 2);
-  w = max(1,innerWidth); h = max(1,innerHeight);
-  scale = min(w*.352,h*.456);
-  canvas.width = Math.round(w*ratio);
-  canvas.height = Math.round(h*ratio);
-  spacing = .75*Math.cbrt(1.25/birds.length);
-  frameFlock(0);
+  w = innerWidth;
+  h = innerHeight;
+  scale = clamp(sqrt(w * h / 1152000), .58, 2);
+  canvas.width = Math.round(w * ratio);
+  canvas.height = Math.round(h * ratio);
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  cell = 13 * scale;
+  columns = Math.ceil(w / cell) + 2;
+  rows = Math.ceil(h / cell) + 2;
+  grid = new Int32Array(columns * rows);
+  for (const bird of birds) bird.fresh = true;
+  placeNewBirds();
   paint();
 }
 
-// A spatial hash accelerates a 3D rank search. World coordinates never wrap.
-// The seven closest birds can be right next to us or far away in a sparse patch.
-// Ballerini et al. (2008), doi:10.1073/pnas.0711437105
-const K = 7, remembered = 2;
-const grid = new Int32Array(32*32*32);
-const distances = new Float64Array(K);
-let tick = 0;
-function findNeighbors(a, cell) {
-  const ix = Math.floor(a.x/cell), iy = Math.floor(a.y/cell), iz = Math.floor(a.z/cell);
-  const list = a.neighbors;
-  distances.fill(Infinity);
-  // Insert into a sorted list of length seven. Exact radius test on the
-  // searched cube tells us whether more distant cells can be skipped.
-  function consider(b) {
-    if (a===b) return;
-    const x = b.x-a.x, y = b.y-a.y, z = b.z-a.z;
-    const d = x*x+y*y+z*z;
-    if (d>=distances[K-1]) return;
-    let j = K-1;
-    while (j>0 && distances[j-1]>d) {
-      list[j] = list[j-1]; distances[j] = distances[j-1]; j--;
+// Sample two nearby positions so even the first frame has a flight direction.
+function placeNewBirds() {
+  sampleFlow(time - .02, 0, true);
+  sampleFlow(time, .02, true);
+}
+
+// Rotate a volume through a bending sheet. Crosswise rolls produce dense folds
+// when we see the flock edge-on. Each bird steers toward its part of the flow.
+function sampleFlow(t, dt, placing = false) {
+  const p = pointer;
+  const turn = .165*t + .13*sin(.6*t);
+  const ct = cos(turn), st = sin(turn);
+  const cx = w * (.5 + .075*sin(.47*t - .3) + .032*sin(.88*t + .7));
+  const cy = h * (.416 + .043*sin(.53*t) + .035*sin(.79*t + .3));
+  const length = w * (.322 + .046*cos(.61*t) - .026*sin(.37*t));
+  const wave = 1.04*t + .65*sin(.82*t);
+  const swell = .111 + .033*cos(.57*t);
+  const slope = .077*sin(.44*t - .4);
+  const gatherRadius = min(w, h) * .205;
+  const pull = p.pull;
+  const orbit = t * 1.65;
+
+  for (const bird of birds) {
+    if (placing && !bird.fresh) continue;
+    const u = bird.a*ct + bird.c*st;
+    const z = bird.c*ct - bird.a*st;
+    const roll = 3.7*u + .72*t + 1.25*sin(2.5*u - .66*t);
+    const across = bird.b*cos(roll) + z*sin(roll);
+    const deep = z*cos(roll) - bird.b*sin(roll);
+    const bend = 3.6*u - wave;
+    const width = .139 + .056*cos(5.1*u + .86*t - 1.1);
+    const flutter = bird.phase + 1.45*t;
+    let tx = cx + length*u + w * (
+      .046*sin(4.8*u + .74*t + .25) + .037*sin(bend + 1.6)*across
+      + .061*deep + .018*cos(7*u - .94*t) * bird.b
+    ) + 6*scale*sin(flutter);
+    let ty = cy + h * (
+      slope*u - swell*sin(bend) + .046*sin(6.6*u + .69*t - 1)
+      + width*across + .041*deep*sin(bend + 1.2)
+      + .022*sin(8*u - 1.1*t + 2.9*deep)
+    ) + 6*scale*cos(flutter * 1.3);
+    if (pull > .001) {
+      // Holding the pointer banks the flock into a circulating group.
+      const angle = orbit + .9*deep;
+      tx += pull * (p.x + gatherRadius*(u*cos(angle) - across*sin(angle)) - tx);
+      ty += pull * (p.y + gatherRadius*(u*sin(angle) + across*cos(angle))*.78 - ty);
     }
-    list[j] = b; distances[j] = d;
-  }
-  for (let r=1; r<=2; r++) {
-    for (let z=iz-r; z<=iz+r; z++) {
-      for (let y=iy-r; y<=iy+r; y++) {
-        const row = ((z&31)<<10) | ((y&31)<<5);
-        for (let x=ix-r; x<=ix+r; x++) {
-          if (r>1 && Math.abs(x-ix)<r && Math.abs(y-iy)<r && Math.abs(z-iz)<r) continue;
-          for (let j=grid[row | (x&31)]; j>=0; j=birds[j].next) consider(birds[j]);
-        }
+    if (dt > 0) {
+      const fx = (tx - bird.tx)/dt, fy = (ty - bird.ty)/dt;
+      const fz = (deep - bird.depth) * 95 * scale / dt;
+      if (placing) {
+        bird.x = tx;
+        bird.y = ty;
+        bird.heading = Math.atan2(fy, fx);
+        bird.speed = max(12*scale, sqrt(fx*fx + fy*fy));
+        bird.vx = bird.speed*cos(bird.heading);
+        bird.vy = bird.speed*sin(bird.heading);
+        bird.vz = fz;
+        bird.yaw = bird.bank = 0;
+        bird.fresh = false;
+      } else {
+        bird.steerX = 4.6*fx + 10*(tx - bird.x);
+        bird.steerY = 4.6*fy + 10*(ty - bird.y);
+        bird.damping = 4.8;
+        bird.vz += (fz - bird.vz)*dt*5;
       }
     }
-    if (distances[K-1] <= (r*cell)**2) return;
+    bird.depth = deep;
+    bird.tx = tx;
+    bird.ty = ty;
   }
-  // An isolated bird can still find its neighbors in open space.
-  distances.fill(Infinity);
-  for (const b of birds) consider(b);
 }
 
-function interactions() {
-  const cell = 1.75*spacing;
-  grid.fill(-1);
-  for (let i=0; i<birds.length; i++) {
-    const b = birds[i];
-    const slot = ((Math.floor(b.z/cell)&31)<<10) |
-                 ((Math.floor(b.y/cell)&31)<<5) | (Math.floor(b.x/cell)&31);
-    b.next = grid[slot]; grid[slot] = i;
-  }
-  for (let i=0; i<birds.length; i++) {
-    const a = birds[i];
-    // Stagger perception so the birds don't all react at once.
-    const sense = !a.neighbors.length || (tick+i)%4===0;
-    if (sense) findNeighbors(a,cell);
-    if (!a.contacts.length) a.contacts = a.neighbors.slice(K-remembered);
-    let fx=0, fy=0, fz=0, vx=0, vy=0, vz=0, ox=0, oy=0, oz=0;
-    let signal = null;
-    for (let j=0; j<K; j++) {
-      const b = a.neighbors[j];
-      const x=b.x-a.x, y=b.y-a.y, z=b.z-a.z;
-      const r=sqrt(x*x+y*y+z*z)+1e-8, d=r/spacing;
-      const separation = min(0,d-.93);
-      const push = (3.4*separation + .49*clamp(d-1.02,0,1.4))/r;
-      fx+=x*push; fy+=y*push; fz+=z*push;
-      vx+=b.vx; vy+=b.vy; vz+=b.vz;
-      ox+=x/r; oy+=y/r; oz+=z/r;
-      if (b.pulse>.20 && b.pulse<b.duration-.022 && !signal) signal=b;
-    }
-    // A bird with neighbors concentrated on one side is exposed. A
-    // spontaneous bank there can be relayed one neighbor at a time.
-    // The squared mean bearing is a local proxy for an exposed tip.
-    // Attanasi et al. (2015), doi:10.1098/rsif.2015.0319
-    // Copying and the cooldown are simulation choices, inspired by ColT
-    // (doi:10.3389/fevo.2023.1198248). No group-wide turn is scheduled.
-    if (a.pulse<=-2.15 && (signal || sense)) {
-      const exposed = (ox*ox+oy*oy+oz*oz)/(K*K);
-      if (signal || (random(a)<.000005+.0014*max(0,exposed-.19))) {
-        a.pending = signal || a;
-        if (!signal) {
-          a.angle = (random(a)<.5 ? -1 : 1)*(1.18+random(a)*.99);
-          a.tilt = (random(a)-.5)*1.78;
-          a.duration = .95+random(a)*.58;
-        }
-      }
-    }
-    const alignment = 8;
-    a.ax = fx + alignment*(vx/K-a.vx);
-    a.ay = fy + alignment*(vy/K-a.vy) - .38*a.vy;
-    a.az = fz + alignment*(vz/K-a.vz);
-    if (a.pulse>0) {
-      const pulse = 2*sin(PI*a.pulse/a.duration)**2/a.duration;
-      a.ax -= pulse*a.angle*a.vz;
-      a.az += pulse*a.angle*a.vx;
-      a.ay += pulse*a.tilt*cruise;
-    }
-  }
-
-  // Extra cohesion heuristic. Retain two familiar neighbors even when
-  // their nearest-neighbor ranks change. A pair drifts freely within
-  // 2.5 spacings, responds to separation, and loses contact beyond 16.
-  // Only the seven current neighbors transmit turns and alignment.
-  for (const a of birds) {
-    for (let j=0; j<a.contacts.length; j++) {
-      const b=a.contacts[j];
-      const dx=b.x-a.x, dy=b.y-a.y, dz=b.z-a.z;
-      const r=sqrt(dx*dx+dy*dy+dz*dz)+1e-8;
-      if (r>16*spacing) {
-        a.contacts[j]=a.neighbors[j+K-remembered];
-        continue;
-      }
-      const stretch = max(0,r/spacing-2.5);
-      const grip = (.13+.036*stretch)*stretch/r;
-      const fx=dx*grip, fy=dy*grip, fz=dz*grip;
-      a.ax+=fx; a.ay+=fy; a.az+=fz;
-      b.ax-=fx; b.ay-=fy; b.az-=fz;
-    }
-  }
-  tick++;
-}
-
-// The drawing follows the birds in unbounded space. The center and spread
-// are used only to frame the picture. No bird steers toward either value.
-// The line of sight and focal length are fixed.
-function frameFlock(dt) {
-  let x=0, y=0, z=0, r2=0, yy=0;
-  for (const b of birds) {
-    x+=b.x; y+=b.y; z+=b.z;
-    r2+=b.x*b.x+b.y*b.y+b.z*b.z;
-    yy+=b.y*b.y;
-  }
-  x/=birds.length; y/=birds.length; z/=birds.length;
-  const spread=sqrt(max(0,r2/birds.length-x*x-y*y-z*z));
-  const lag = dt ? 1-Math.exp(-dt*1.1) : 1;
-  camera.x+=(x-camera.x)*lag;
-  camera.y+=(y-camera.y)*lag;
-  camera.z+=(z-camera.z)*lag;
-  const height=sqrt(max(0,yy/birds.length-y*y));
-  const target=max(2.38,3.95*spread, 5.9*height*min(1,w/h));
-  camera.distance+=(target-camera.distance)*(dt ? 1-Math.exp(-dt*2) : 1);
-}
-
-// Orthonormal camera axes. Positive camera Z points toward the eye.
-function view() {
-  const c = cos(camera.yaw), s = sin(camera.yaw);
-  const u = cos(camera.pitch), v = sin(camera.pitch);
-  return {c,s,u,v, focal: scale*2.64, x: w*.5, y: h*.416};
-}
-
-// Pull toward a point on the focal plane, or push away from a sweep on
-// each bird's depth plane. Rotate the force back to world coordinates.
-function interact(b, lens) {
-  const p = pointer, {c,s,u,v,focal} = lens;
-  const bx=b.x-camera.x, by=b.y-camera.y, bz=b.z-camera.z;
-  const X = c*bx - s*bz, z = s*bx + c*bz;
-  const Y = u*by - v*z, Z = v*by + u*z;
-  let fx = 0, fy = 0, fz = 0;
-  if (p.pull>.001) {
-    const dx = (p.x-lens.x)*camera.distance/focal-X;
-    const dy = (p.y-lens.y)*camera.distance/focal-Y;
-    const pull = p.pull*min(4, 2/sqrt(dx*dx+dy*dy+Z*Z));
-    fx += dx*pull; fy += dy*pull; fz -= Z*pull;
-  }
-  if (p.power>.002) {
-    const zoom = focal/max(.1,camera.distance-Z);
-    const x = lens.x+zoom*X-p.px, y = lens.y+zoom*Y-p.py;
-    const dx = p.x-p.px, dy = p.y-p.py, travel = dx*dx + dy*dy;
-    const along = travel ? clamp((x*dx+y*dy)/travel,0,1) : 1;
-    const rx = x-along*dx, ry = y-along*dy;
-    const d = sqrt(rx*rx+ry*ry)+.1;
-    const radius = min(w*.24,h*.19)*(.72+.28*options.influence);
-    if (d<radius) {
-      const push = p.power*options.influence*(1-d/radius)**2*18/d;
-      fx += rx*push;
-      fy += ry*push;
-    }
-  }
-  const f = -v*fy + u*fz;
-  b.ax += c*fx + s*f;
-  b.ay += u*fy + v*fz;
-  b.az += c*f - s*fx;
-}
-
-// Each bird turns under its own power. All social accelerations are
-// evaluated before any of the positions or velocities change.
 function step(dt) {
   if (!dt) return;
   time += dt;
-  interactions();
-  const lens = (pointer.power>.002 || pointer.pull>.001) ? view() : null;
-  for (const b of birds) {
-    if (b.pending) {
-      const source=b.pending;
-      b.angle=source.angle; b.tilt=source.tilt;
-      b.duration=source.duration;
-      b.pulse=b.duration;
-      b.pending=null;
-    } else b.pulse-=dt;
-    if (lens) interact(b,lens);
-    // Finite steering response, bounded acceleration and a preferred speed.
-    const rate=dt/(dt+.061);
-    b.tx+=(b.ax-b.tx)*rate;
-    b.ty+=(b.ay-b.ty)*rate;
-    b.tz+=(b.az-b.tz)*rate;
-    const parallel = (b.tx*b.vx+b.ty*b.vy+b.tz*b.vz)/(b.speed*b.speed);
-    const throttle = clamp(.62*parallel,-2.6,2.6) - parallel + 5*(1-(b.speed/cruise)**2);
-    const ax = b.tx + throttle*b.vx;
-    const ay = b.ty + throttle*b.vy;
-    const az = b.tz + throttle*b.vz;
-    const kick = dt / sqrt(1+(ax*ax+ay*ay+az*az)/5.76);
-    const vx = b.vx + kick*ax;
-    const vy = b.vy + kick*ay;
-    const vz = b.vz + kick*az;
-    const speed = sqrt(vx*vx+vy*vy+vz*vz);
-    const turn = (b.vx*vz-b.vz*vx)/(dt*b.speed);
-    b.bank += (Math.atan(turn/.62)-b.bank)*dt*8;
-    b.speed = speed;
-    b.vx=vx; b.vy=vy; b.vz=vz;
-    b.x+=vx*dt; b.y+=vy*dt; b.z+=vz*dt;
+  sampleFlow(time, dt);
+  const p = pointer;
+  const radius = min(w * .24, h * .19) * (.72 + .28*options.influence);
+  const dx = p.x - p.px, dy = p.y - p.py;
+  const travel = dx*dx + dy*dy;
+  const strength = p.power * options.influence;
+  grid.fill(-1);
+  for (let i = 0; i < birds.length; i++) {
+    const bird = birds[i];
+    bird.urgency = p.pull;
+    if (strength > .002) {
+      // Distance to the whole mouse stroke, so fast sweeps don't skip birds.
+      const along = travel ? clamp(((bird.x-p.px)*dx + (bird.y-p.py)*dy)/travel, 0, 1) : 1;
+      const x = bird.x - (p.px + along*dx), y = bird.y - (p.py + along*dy);
+      const d2 = x*x + y*y;
+      if (d2 < radius*radius) {
+        const d = sqrt(d2) + .1;
+        const push = strength * (1 - d/radius) ** 2 * radius * 78 / d;
+        bird.steerX += (x - .32*y)*push;
+        bird.steerY += (y + .32*x)*push;
+        bird.urgency = min(1, bird.urgency + 3*strength*(1 - d/radius));
+      }
+    }
+    const col = (bird.x / cell | 0) + 1, row = (bird.y / cell | 0) + 1;
+    if (col > 0 && col < columns-1 && row > 0 && row < rows-1) {
+      const index = row * columns + col;
+      bird.next = grid[index];
+      grid[index] = i;
+    }
   }
+
+  // The spatial grid bounds the work needed to find nearby flockmates.
+  for (const bird of birds) {
+    const col = (bird.x / cell | 0) + 1, row = (bird.y / cell | 0) + 1;
+    let count = 0, weight = 0, sx = 0, sy = 0, ax = 0, ay = 0;
+    if (col > 0 && col < columns-1 && row > 0 && row < rows-1) {
+      cells: for (let r = row-1; r <= row+1; r++) {
+        for (let j = r*columns + col-1; j <= r*columns + col+1; j++) {
+          for (let k = grid[j]; k >= 0; k = birds[k].next) {
+            const other = birds[k];
+            const x = bird.x-other.x, y = bird.y-other.y;
+            const d2 = (x*x + y*y)/(cell*cell);
+            if (d2 > 1 || bird === other) continue;
+            // Two streams can overlap on screen while flying at different depths.
+            const dz = bird.depth - other.depth;
+            const proximity = (1 - d2) / (1 + 8*dz*dz);
+            weight += proximity;
+            ax += proximity * other.vx;
+            ay += proximity * other.vy;
+            if (d2 < .067) {
+              const repel = proximity * 260 * (.067 - d2) / (d2 + .018);
+              sx += x * repel;
+              sy += y * repel;
+            }
+            if (++count === 7) break cells;
+          }
+        }
+      }
+    }
+    if (count) {
+      const align = 3.8 / max(1, weight);
+      bird.steerX += sx + align*ax;
+      bird.steerY += sy + align*ay;
+      bird.damping += align*weight;
+    }
+  }
+  // Finish all neighbor queries before changing any bird's velocity.
+  for (const bird of birds) fly(bird, dt);
+}
+
+function fly(bird, dt) {
+  const x = bird.steerX / bird.damping, y = bird.steerY / bird.damping;
+  const targetSpeed = sqrt(x*x + y*y);
+  // Signed shortest turn from actual to desired velocity, also across ±π.
+  const error = Math.atan2(bird.vx*y - bird.vy*x, bird.vx*x + bird.vy*y);
+  const maxRate = 5.2 + 5*bird.urgency;
+  const response = bird.damping * min(2.5, targetSpeed / bird.speed);
+  const yaw = clamp(error * response, -maxRate, maxRate);
+  bird.yaw += (yaw - bird.yaw) * (1 - Math.exp(-dt*25));
+  bird.heading += bird.yaw * dt;
+
+  // Shed speed before tight turns. Never reverse or slide sideways.
+  const cruise = clamp(targetSpeed * max(.16, cos(error)), 12*scale, max(w,h)*.81);
+  bird.speed += (cruise - bird.speed) * (1 - Math.exp(-dt*bird.damping));
+  bird.vx = bird.speed*cos(bird.heading);
+  bird.vy = bird.speed*sin(bird.heading);
+  bird.x += bird.vx*dt;
+  bird.y += bird.vy*dt;
+  const lean = Math.atan(bird.speed * bird.yaw / (250*scale));
+  bird.bank += (lean - bird.bank) * (1 - Math.exp(-dt*10));
 }
 
 // Cache the wing beats at several roll angles and viewing angles. The beak
@@ -613,7 +535,7 @@ function makeSprites() {
   g.clearRect(0, 0, atlas.width, atlas.height);
   g.fillStyle = options.color;
   for (let row = 0; row < rolls*pitches; row++) {
-    const roll = (row % rolls - 5) * .30;
+    const roll = (row % rolls - 5) * .25;
     const pitch = (Math.floor(row/rolls) - 3) * .36;
     const cr = cos(roll), sr = sin(roll), cp = cos(pitch), sp = sin(pitch);
     for (let i = 0; i < beats; i++) {
@@ -664,108 +586,50 @@ function makeSprites() {
   }
 }
 
-// Draw from far to near, keeping the order of the physics array fixed.
-const layers = new Int32Array(64);
 function paint() {
   ctx.resetTransform();
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  const ratio = canvas.width/w;
-  const {c,s,u,v,focal,x,y} = view();
-  layers.fill(-1);
-  for (let i=0; i<birds.length; i++) {
-    const b = birds[i];
-    const bx=b.x-camera.x, by=b.y-camera.y, bz=b.z-camera.z;
-    const z = s*bx + c*bz;
-    b.screenX = c*bx - s*bz;
-    b.screenY = u*by - v*z;
-    b.depth = v*by + u*z;
-    if (b.depth>=camera.distance-.05) continue;
-    const layer = clamp(Math.floor(32+59*b.depth/camera.distance),0,63);
-    b.nextDraw = layers[layer];
-    layers[layer] = i;
+  const unit = options.size * scale * 1.25;
+  const ratio = canvas.width / w;
+  for (const bird of birds) {
+    const phase = bird.phase + time*bird.beat*2*PI;
+    const glide = sin(time*2.4 + bird.phase*5) > .8;
+    const wing = glide ? 4 : Math.floor(phase*(beats/(2*PI))) % beats;
+    const pitch = Math.atan2(bird.vz, bird.speed);
+    const row = clamp(Math.round(pitch/.36)+3, 0, pitches-1)*rolls
+              + clamp(Math.round(bird.bank/.25)+5, 0, rolls-1);
+    const size = unit * bird.span * (1+.23*bird.depth);
+    const pixels = size * ratio;
+    const sheet = sheets[pixels < 4 ? 4 : pixels < 8 ? 3 : pixels < 16 ? 2 : pixels < 32 ? 1 : 0];
+    const tile = sheet.width / beats;
+    const dx = ratio * bird.vx / bird.speed, dy = ratio * bird.vy / bird.speed;
+    ctx.setTransform(dx, dy, -dy, dx, bird.x*ratio, bird.y*ratio);
+    ctx.drawImage(sheet, wing*tile, row*tile, tile, tile, -size*.5, -size*.5, size, size);
   }
-
-  for (let layer=0; layer<64; layer++) {
-    // Atmospheric perspective: distant silhouettes fade into the sky.
-    ctx.globalAlpha = clamp(.77+(layer-32)*.012,.42,1);
-    for (let i=layers[layer]; i>=0; i=birds[i].nextDraw) {
-      const b = birds[i];
-      const distance = camera.distance-b.depth;
-      const zoom = focal/distance;
-      const px = x+b.screenX*zoom, py = y+b.screenY*zoom;
-      // Preserve subpixel wing detail when the flock spreads far away.
-      const size = options.size*b.span*sqrt(zoom*zoom+78*78)/256;
-      if (px < -size || py < -size || px > w+size || py > h+size) continue;
-
-      // Differentiate the perspective projection along the flight vector.
-      const z = s*b.vx+c*b.vz, toward = v*b.vy+u*z;
-      const dx = c*b.vx-s*b.vz+b.screenX*toward/distance;
-      const dy = u*b.vy-v*z+b.screenY*toward/distance;
-      const length = sqrt(dx*dx+dy*dy);
-      const phase = b.phase + time*b.beat*2*PI;
-      let wing = sin(time*2.4+b.phase*5)>.8 ? 4 : Math.floor(phase*beats/(2*PI))%beats;
-
-      // Camera ray in world space, then the pitch and roll of the bird
-      // relative to the ray. Its wings bank about its own forward axis.
-      const ex = s*u*camera.distance+camera.x-b.x;
-      const ey = v*camera.distance+camera.y-b.y;
-      const ez = c*u*camera.distance+camera.z-b.z;
-      const forward = (ex*b.vx + ey*b.vy + ez*b.vz) / b.speed;
-      const pitch = Math.asin(clamp(forward/sqrt(ex*ex+ey*ey+ez*ez),-1,1));
-      let roll = Math.atan2(ex*b.vz-ez*b.vx, ey*b.speed-forward*b.vy) - b.bank;
-      if (cos(roll)<0) {
-        wing = (wing+beats/2)%beats;
-        roll += roll<0 ? PI : -PI;
-      }
-      const row = clamp(Math.round(pitch/.36)+3,0,pitches-1)*rolls
-                + clamp(Math.round(roll/.30)+5,0,rolls-1);
-      const pixels = size*ratio;
-      const sheet = sheets[pixels<4 ? 4 : pixels<8 ? 3 : pixels<16 ? 2 : pixels<32 ? 1 : 0];
-      const tile = sheet.width/beats;
-      // A nearly end-on bird has no reliable projected heading. Keep its
-      // last bearing through the singularity instead of spinning the wings.
-      if (length>.065*b.speed) {
-        b.noseX=dx/length;
-        b.noseY=dy/length;
-      }
-      const right = ratio*b.noseX, down = ratio*b.noseY;
-      ctx.setTransform(right,down,-down,right,px*ratio,py*ratio);
-      ctx.drawImage(sheet,wing*tile,row*tile,tile,tile,-size*.5,-size*.5,size,size);
-    }
-  }
-  ctx.globalAlpha = 1;
 }
 
 let frame;
 function animate(now) {
-  const delta = last ? min((now-last)/1000,.067) : 0;
+  const delta = last ? min((now-last)/1000, .05) : 0;
   last = now;
   if (paused) return;
   const p = pointer;
   p.power *= Math.exp(-delta*2.6);
-  const goal = p.held ? min(1.5,options.influence) : 0;
-  p.pull += (goal-p.pull)*(1-Math.exp(-delta*3.5));
-  // Keep the same integration step across frame rates and speed settings.
-  const dt = 1/60;
-  accumulated = min(accumulated+delta*options.speed,4*dt);
-  if (accumulated>=dt) {
-    let elapsed = 0;
-    while (accumulated>=dt) {
-      step(dt);
-      elapsed += dt;
-      accumulated -= dt;
-    }
-    p.px = p.x; p.py = p.y;
-    if (!p.held || !options.influence) frameFlock(elapsed);
-    paint();
-  }
+  const goal = p.held ? min(.985, .94*options.influence) : 0;
+  p.pull += (goal - p.pull)*(1 - Math.exp(-delta*3.5));
+  const elapsed = delta*options.speed;
+  const steps = max(1, Math.ceil(elapsed/.027));
+  for (let i = 0; i < steps; i++) step(elapsed/steps);
+  p.px = p.x;
+  p.py = p.y;
+  paint();
   frame = requestAnimationFrame(animate);
 }
 
 let holdTimer, touchX, touchY;
 function forgetPointer() {
   clearTimeout(holdTimer);
-  Object.assign(pointer, {active: false, held: false, power: 0, pull: 0});
+  Object.assign(pointer, {active: false, held: false, power: 0});
 }
 
 function track(event) {
@@ -899,9 +763,8 @@ function updateSlider(input) {
   const output = input.parentElement.querySelector("output");
   if (input.id === "count") {
     output.value = value.toLocaleString();
-    // Restart together if the population changes so there are no stale
-    // references to birds removed by the slider.
-    startFlock(value);
+    while (birds.length < value) birds.push(newBird());
+    birds.length = value;
   } else if (input.id === "influence") {
     output.value = Math.round(value*100) + "%";
   } else {
@@ -911,8 +774,8 @@ function updateSlider(input) {
 for (const input of sliders) {
   input.oninput = () => {
     updateSlider(input);
-    if (input.id === "count") resize();
-    else paint();
+    if (input.id === "count") placeNewBirds();
+    paint();
   };
 }
 function reset() {

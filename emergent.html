@@ -315,36 +315,48 @@ const camera = {yaw: -.26, pitch: -.23, distance: 2.75, x:0, y:0, z:0};
 let time = 0, paused = false, last = 0, accumulated = 0;
 const birds = [];
 
-// A fixed seed makes the undisturbed flight reproducible.
-let randomState = 42;
 function random(bird) {
+  if (!bird) return Math.random();
   // After initialization every bird owns its stream of random decisions.
-  const seed = ((bird ? bird.seed : randomState) + 0x6d2b79f5) >>> 0;
-  if (bird) bird.seed = seed;
-  else randomState = seed;
+  const seed = bird.seed = (bird.seed + 0x6d2b79f5) >>> 0;
   let z = Math.imul(seed ^ (seed>>>15), seed|1);
   z ^= z + Math.imul(z ^ (z>>>7), z|61);
   return ((z ^ (z>>>14)) >>> 0) / 4294967296;
 }
 
-function newBird() {
+function startFlock(count) {
+  // Sample a new volume and flight direction once, then let local rules take over.
+  const yaw = 2*PI*random();
+  const flight = {
+    c: cos(yaw), s: sin(yaw),
+    length: .86+.34*random(), height: .18+.16*random(), depth: .36+.24*random(),
+    slope: .5*(random()-.5), bend: 2*PI*random(), turn: 2*PI*random(),
+    lift: .08+.14*random(), sway: .10+.16*random()
+  };
+  tick = time = last = accumulated = 0;
+  birds.length = 0;
+  while (birds.length < count) birds.push(newBird(flight));
+}
+
+function newBird(flight) {
   let x, y, z;
   do {
     x = random()*2-1; y = random()*2-1; z = random()*2-1;
   } while (x*x+y*y+z*z > 1);
-  // A loose, curving flight front at startup. Neighboring birds already
-  // share most of their heading when the scene opens.
-  const bend = 3.6*x + .9*z, turn = 2.4*x + .55*y;
-  const dy = -.46*cos(bend) + .17*z + .38*(random()-.5);
-  const dz = .55*cos(turn) + .15*y + .48*(random()-.5);
-  const vx = cruise/sqrt(1+dy*dy+dz*dz);
+  const {c,s,length,height,depth,slope,lift,sway} = flight;
+  const bend = 3.6*x + .9*z + flight.bend, turn = 2.4*x + .55*y + flight.turn;
+  const X = length*x, Y = height*y + slope*x - lift*sin(bend) + .077*z;
+  const Z = depth*z + sway*sin(turn);
+  // Start near the local tangent with individual variation, at cruise speed.
+  const dy = slope - 3.6*lift*cos(bend) + .38*(random()-.5);
+  const dz = 2.4*sway*cos(turn) + .48*(random()-.5);
+  const speed = cruise/sqrt(length*length+dy*dy+dz*dz);
   return {
-    x: 1.08*x-.09, y: .255*y-.16*sin(bend)+.077*z,
-    z: .49*z + .19*sin(turn),
-    vx, vy: dy*vx, vz: dz*vx,
+    x: c*X-s*Z, y: Y, z: s*X+c*Z,
+    vx: (c*length-s*dz)*speed, vy: dy*speed, vz: (s*length+c*dz)*speed,
     speed: cruise, ax: 0, ay: 0, az: 0, next: -1,
     phase: random()*2*PI, beat: 3.6+1.8*random(), span: 6.4+2.4*random(),
-    seed: Math.imul(randomState,0x9e3779b1)>>>0, neighbors: [], contacts: [],
+    seed: Math.floor(random()*0x100000000), neighbors: [], contacts: [],
     pulse: -5, duration: 0, pending: null, angle: 0, tilt: 0,
     tx: 0, ty: 0, tz: 0, bank: 0, depth: 0, screenX: 0, screenY: 0, nextDraw: -1,
     noseX: 1, noseY: 0
@@ -889,10 +901,7 @@ function updateSlider(input) {
     output.value = value.toLocaleString();
     // Restart together if the population changes so there are no stale
     // references to birds removed by the slider.
-    randomState = 42;
-    tick = time = last = accumulated = 0;
-    birds.length = 0;
-    while (birds.length < value) birds.push(newBird());
+    startFlock(value);
   } else if (input.id === "influence") {
     output.value = Math.round(value*100) + "%";
   } else {
